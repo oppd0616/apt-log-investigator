@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 366" width="1040" height="366" role="img" aria-labelledby="title desc">
+  <title id="title">Gallery case · five evidence records</title>
+  <desc id="desc">A Sysmon connection matches a Zeek observation. Later, one host writes and loads the same path. File transfer remains unverified.</desc>
+  <defs>
+    <pattern id="points" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".9" fill="#325269"/>
+    </pattern>
+  </defs>
+  <rect width="1040" height="366" rx="18" fill="#102636"/>
+  <rect x="690" y="10" width="320" height="72" fill="url(#points)"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#F3F9FD">
+    <g font-family="Consolas, monospace" fill="#7CE4C0" font-size="14" letter-spacing="2">
+      <text x="36" y="39">CASE 01   /   SYSMON + ZEEK</text>
+      <text x="1004" y="39" text-anchor="end">SYNTHETIC DATA</text>
+    </g>
+    <text x="35" y="83" font-size="32" font-weight="bold">What happened before the module loaded?</text>
+    <path d="M36 108 H1004" stroke="#335064"/>
+    <g font-size="15" fill="#A1C1D6" font-family="Consolas, monospace">
+      <text x="36" y="140">09:00:08.000</text>
+      <text x="344" y="140">09:00:09.100</text>
+      <text x="586" y="140">09:00:11.300</text>
+      <text x="828" y="140">09:00:12.100</text>
+    </g>
+    <rect x="36" y="155" width="220" height="92" rx="9" fill="#213F55" stroke="#729FC3"/>
+    <rect x="344" y="155" width="177" height="92" rx="9" fill="#14453F" stroke="#58CFAC"/>
+    <rect x="586" y="155" width="177" height="92" rx="9" fill="#14453F" stroke="#58CFAC"/>
+    <rect x="828" y="155" width="176" height="92" rx="9" fill="#14453F" stroke="#58CFAC"/>
+    <g font-size="14" font-family="Consolas, monospace" fill="#87EFCD">
+      <text x="53" y="185" fill="#ACD6FC">E006 + E007</text>
+      <text x="361" y="185">E010</text><text x="603" y="185">E012</text><text x="845" y="185">E013</text>
+    </g>
+    <g font-size="19" font-weight="bold">
+      <text x="53" y="221">SMB connection</text>
+      <text x="361" y="221">File write</text><text x="603" y="221">Process start</text><text x="845" y="221">Module load</text>
+    </g>
+    <g stroke-width="2" fill="none">
+      <path d="M256 201 H344" stroke="#F2BB68" stroke-dasharray="6 6"/>
+      <path d="M432 247 V277 H916 V247 M763 201 H828" stroke="#73DDBB"/>
+    </g>
+    <rect x="580" y="262" width="188" height="28" fill="#102636"/>
+    <text x="674" y="282" font-size="16" text-anchor="middle" fill="#87EFCD">Same path on host B</text>
+    <text x="36" y="279" font-size="16" fill="#FFD08C">Transfer unverified</text>
+    <path d="M36 305 H1004" stroke="#335064"/>
+    <g fill="#B9CDDB" font-size="15">
+      <text x="36" y="340">14 records    /    2 hosts    /    1 finding</text>
+      <text x="1004" y="340" text-anchor="end">UTC    ·    Gallery case    ·    blueglass.dll</text>
+    </g>
+  </g>
+</svg>

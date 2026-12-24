@@ -1,0 +1,3 @@
+{"ts":1768467602.08,"uid":"CdEmO00002000","id.orig_h":"192.0.2.26","id.orig_p":51000,"id.resp_h":"198.51.100.8","id.resp_p":443,"proto":"tcp","service":"ssl","duration":2.3,"orig_bytes":18304,"resp_bytes":448,"conn_state":"SF"}
+{"ts":1768467608.08,"uid":"CdEmO00008000","id.orig_h":"192.0.2.14","id.orig_p":51120,"id.resp_h":"192.0.2.26","id.resp_p":445,"proto":"tcp","service":"smb","duration":2.3,"orig_bytes":18304,"resp_bytes":448,"conn_state":"SF"}
+{"ts":1768467608.28,"uid":"CdEmO00008200","id.orig_h":"192.0.2.14","id.orig_p":51121,"id.resp_h":"198.51.100.8","id.resp_p":443,"proto":"tcp","service":"ssl","duration":2.3,"orig_bytes":18304,"resp_bytes":448,"conn_state":"SF"}
