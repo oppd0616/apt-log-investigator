@@ -26,6 +26,17 @@ def _link(eid):
     return f'<a href="#{safe}">{safe}</a>'
 
 
+def _render_actor(role, actor):
+    links = actor.get("links")
+    if isinstance(links, list):
+        if not links:
+            ids = " ".join(map(_link, actor.get("insufficient_ids", [])))
+            return f"<p>{escape(role)} · insufficient　{ids}</p>"
+        parts = [f'{escape(item["link"])} (' + " ".join(map(_link, item["ids"])) + ")" for item in links]
+        return f"<p>{escape(role)} · " + "；".join(parts) + "</p>"
+    return f'<p>{escape(role)} · {escape(actor["link"])}　' + " ".join(map(_link, actor["ids"])) + "</p>"
+
+
 def html(report):
     events = report["events"]
     hosts = {e["host"] for e in events if e["host"]}
@@ -49,12 +60,17 @@ def html(report):
         pieces.append('</ul><p class="sub">缺少内容哈希或共享审计时，时间顺序无法证明文件来源或恶意意图。</p>')
         if "advisory" in finding:
             advisory = finding["advisory"]
-            pieces.append("<p>模型复核　" + escape(advisory["status"]) + "</p>")
+            meta = []
+            if advisory.get("tool_used"):
+                meta.append(f'tool={escape(advisory["tool_used"])}')
+            if isinstance(advisory.get("models"), dict):
+                m = advisory["models"]
+                meta.append(f'models={escape(str(m.get("investigator", "")))}/{escape(str(m.get("reviewer", "")))}')
+            suffix = f"　({', '.join(meta)})" if meta else ""
+            pieces.append("<p>模型复核　" + escape(advisory["status"]) + suffix + "</p>")
             for role in ("investigator", "reviewer"):
                 if role in advisory:
-                    actor = advisory[role]
-                    pieces.append(f'<p>{role} · {escape(actor["link"])}　' +
-                                  " ".join(map(_link, actor["ids"])) + "</p>")
+                    pieces.append(_render_actor(role, advisory[role]))
         pieces.append("</section>")
     if not report["findings"]:
         pieces.append("<section>未发现符合当前条件的写入与加载组合。仍可逐条核对原始记录。</section>")
@@ -64,8 +80,9 @@ def html(report):
                       f'<code>{escape(e["time"][11:23])}</code>　{NAMES[e["kind"]]}　'
                       f'{escape(e["host"] or "Zeek")}　{escape(e["target"] or e["image"])}</summary><dl>')
         for key, label in (("ref", "来源"), ("time", "时间"), ("process", "进程实例"),
-                           ("image", "进程映像"), ("target", "目标")):
-            if e[key]:
+                           ("image", "进程映像"), ("parent", "父进程实例"), ("parent_image", "父进程映像"),
+                           ("target", "目标")):
+            if e.get(key):
                 pieces.append(f"<dt>{label}</dt><dd><code>{escape(e[key])}</code></dd>")
         pieces.append("</dl></details>")
     pieces.append("</main></html>")

@@ -8,11 +8,13 @@ import json
 import math
 import ntpath
 from pathlib import Path
+import re
 import uuid
 from xml.etree import ElementTree as ET
 
 EVENTS = {1: "start", 3: "connect", 7: "load", 11: "write"}
 MAX_BYTES = 16 * 1024 * 1024
+_XML_UNSAFE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +26,8 @@ class Event:
     host: str = ""
     process: str = ""
     image: str = ""
+    parent: str = ""
+    parent_image: str = ""
     path: str = ""
     flow: str = ""
     source: str = ""
@@ -54,9 +58,9 @@ def _guid(value):
 
 
 def _sysmon(raw, name):
-    # This example deliberately rejects DTDs and non-UTF-8 input.
+    # This example deliberately rejects DTDs, entities and non-UTF-8 input.
     text = raw.decode("utf-8-sig")
-    if "<!DOCTYPE" in text or "<!ENTITY" in text or "\x00" in text:
+    if _XML_UNSAFE_RE.search(text) or "\x00" in text:
         raise ValueError(f"unsupported XML in {name}")
     root = ET.fromstring(text)
     for tag in root.iter():
@@ -83,9 +87,11 @@ def _sysmon(raw, name):
                 net.update(source=str(ip_address(fields["SourceIp"])),
                            destination=str(ip_address(fields["DestinationIp"])),
                            port=int(fields["DestinationPort"]))
+            parent = _guid(fields.get("ParentProcessGuid")) if kind == "start" else ""
+            parent_image = fields.get("ParentImage", "") if kind == "start" else ""
             yield dict(ref=ref, ts=at.timestamp(), kind=kind, host=host,
                        process=_guid(fields.get("ProcessGuid")), image=fields.get("Image", ""),
-                       path=path, **net)
+                       parent=parent, parent_image=parent_image, path=path, **net)
         except (KeyError, AttributeError, ValueError, TypeError, OverflowError) as exc:
             raise ValueError(f"invalid Sysmon record at {ref}") from exc
 
@@ -97,9 +103,10 @@ def _zeek(raw, name):
         ref = f"{name}#L{n}"
         try:
             row = json.loads(line)
-            if row["proto"] not in ("tcp", "udp"):
+            proto = str(row["proto"]).lower()
+            if proto not in ("tcp", "udp"):
                 continue
-            flow = _flow(*(row[k] for k in ("proto", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p")))
+            flow = _flow(proto, *(row[k] for k in ("id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p")))
             ts = float(row["ts"])
             if not math.isfinite(ts) or not 0 <= ts < 253402300799:
                 raise ValueError

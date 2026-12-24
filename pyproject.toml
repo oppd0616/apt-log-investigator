@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apt-log-investigator"
+version = "0.2.0"
+description = "Offline-first Sysmon and Zeek evidence correlation with optional read-only SQL and cross-role LLM review."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+apt-investigator = "investigator.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["investigator*"]

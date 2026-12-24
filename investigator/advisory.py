@@ -1,45 +1,73 @@
-"""Optional, read-only second opinion on a single finding. No log or file access."""
+"""Optional, read-only second opinion with SQL/ID retrieval and cross-role verification."""
 from __future__ import annotations
 
 from datetime import datetime
 from http.client import HTTPSConnection
 import json
+import ntpath
 import os
 import re
 from time import monotonic
 from urllib.parse import urlsplit
 
+from .correlate import query_sanitized_sql
 
 MAX_CARDS = 32
 MAX_READ = 8
 MAX_RESPONSE = 64 * 1024
-TIMEOUT = 12
+DEFAULT_MAX_TOKENS = 1024
+TIMEOUT = 20
 KINDS = {"start", "write", "load", "connect", "zeek"}
+_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 _SELECT = (
-    'Choose up to 8 unique event IDs from the catalog for a read-only evidence check. '
-    'Prefer complementary events such as write/load or connect/zeek. '
-    'Return only JSON {"tool":"read_events","ids":["E001","E002"]}.'
+    'Choose up to 8 relevant event IDs for a read-only evidence check using one tool call. '
+    'You may select IDs directly from catalog via {"tool":"read_events","ids":["E001","E002"]} '
+    'OR query the read-only SQLite table events(id, kind, t_ms, host, process, target) via '
+    '{"tool":"run_sql","sql":"SELECT id FROM events WHERE ... LIMIT 8"}. '
+    'Prefer complementary pairs such as write/load, start/load or connect/zeek. Return only JSON.'
 )
 _CHECK = (
-    'Inspect only the supplied events. Empty values are unknown. t_ms is elapsed time. '
-    'Identify one link using the smallest supporting set of distinct IDs. '
-    'shared_process requires the same nonempty process and host aliases. '
-    'shared_target requires the same nonempty target for a write/load pair on one host '
+    'Inspect only the supplied aliased events. Empty values are unknown. t_ms is elapsed ms. '
+    'List ALL defensible links supported by the smallest distinct ID sets: '
+    'shared_process requires the same nonempty process and host aliases; '
+    'shared_target requires the same nonempty target for a write/load pair on one host with write.t_ms < load.t_ms, '
     'or for matching connect/zeek records (Zeek may lack a host). '
-    'Otherwise use insufficient and cite at least one inspected ID. '
+    'If no defensible link exists, return {"links":[],"insufficient_ids":["E001"]} citing at least one visible ID. '
     'A link alone does not establish malicious intent. '
-    'Choose exactly one link value: shared_target, shared_process or insufficient. '
-    'Return only JSON, for example {"link":"shared_target","ids":["E001","E002"]}.'
+    'Return only JSON, e.g. {"links":[{"link":"shared_target","ids":["E001","E002"]}]}.'
 )
+
+
+def _extract_json_object(text: str) -> dict:
+    raw = text.strip()
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    match = _FENCE_RE.search(raw)
+    if match:
+        obj = json.loads(match.group(1))
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("Model response did not contain a valid JSON object")
 
 
 def _client():
-    """Use one explicitly configured HTTPS endpoint and reject redirects."""
+    """Use one explicitly configured HTTPS endpoint, optional heterogeneous reviewer model, no redirects."""
     url = os.getenv("APT_LLM_URL", "")
     key = os.getenv("APT_LLM_KEY", "")
-    model = os.getenv("APT_LLM_MODEL", "")
-    if not (url and key.strip() and model.strip()):
+    inv_model = os.getenv("APT_LLM_MODEL", "").strip()
+    rev_model = os.getenv("APT_LLM_REVIEWER_MODEL", "").strip() or inv_model
+    raw_max_tokens = os.getenv("APT_LLM_MAX_TOKENS", "").strip()
+    try:
+        max_tokens = max(256, min(8192, int(raw_max_tokens))) if raw_max_tokens else DEFAULT_MAX_TOKENS
+    except ValueError:
+        max_tokens = DEFAULT_MAX_TOKENS
+
+    if not (url and key.strip() and inv_model):
         raise ValueError("Set APT_LLM_URL, APT_LLM_KEY and APT_LLM_MODEL for optional review")
     try:
         dest = urlsplit(url)
@@ -55,11 +83,15 @@ def _client():
         if payload["stage"] == "select":
             prompt = _SELECT
         elif role == "reviewer":
-            prompt = "Independently verify the strongest defensible link. " + _CHECK
+            prompt = "Independently verify all defensible links without adding unverified claims. " + _CHECK
         else:
-            prompt = "Propose the strongest defensible link. " + _CHECK
+            prompt = "Identify all defensible links from the inspected evidence. " + _CHECK
+        model = rev_model if role == "reviewer" else inv_model
         body = json.dumps({
-            "model": model, "response_format": {"type": "json_object"}, "max_tokens": 256,
+            "model": model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": prompt},
                          {"role": "user", "content": json.dumps(payload)}],
         }).encode()
@@ -83,11 +115,23 @@ def _client():
             choice = json.loads(data)["choices"][0]
             if choice.get("finish_reason") not in (None, "stop"):
                 raise RuntimeError("Incomplete model response")
-            return json.loads(choice["message"]["content"])
+            return _extract_json_object(choice["message"]["content"])
         finally:
             conn.close()
 
+    chat.models = {"investigator": inv_model, "reviewer": rev_model}  # type: ignore[attr-defined]
     return chat
+
+
+def _normalize_alias_value(kind: str, field: str, raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if field == "host":
+        return value.casefold()
+    if field == "target" and kind in ("write", "load"):
+        return ntpath.normcase(ntpath.normpath(value))
+    return value
 
 
 def _project(cards):
@@ -109,7 +153,7 @@ def _project(cards):
         when = datetime.fromisoformat(stamp)
         event = {"id": eid, "kind": kind, "t_ms": when}
         for field, mapping in aliases.items():
-            value = card[field].strip()
+            value = _normalize_alias_value(kind, field, card[field])
             if value and value not in mapping:
                 mapping[value] = f"{field[0].upper()}{len(mapping) + 1}"
             event[field] = mapping.get(value, "")
@@ -121,24 +165,21 @@ def _project(cards):
     return events
 
 
-def _ids(reply, visible):
-    ids = reply.get("ids")
-    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_READ
-            or any(not isinstance(i, str) or i not in visible for i in ids)
-            or len(set(ids)) != len(ids)):
+def _ids(raw_ids, visible):
+    if (not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= MAX_READ
+            or any(not isinstance(i, str) or i not in visible for i in raw_ids)
+            or len(set(raw_ids)) != len(raw_ids)):
         raise ValueError("Evidence IDs must be unique and visible in this stage")
-    return sorted(ids)
+    return sorted(raw_ids)
 
 
-def _check(reply, visible):
-    if set(reply) != {"link", "ids"} or reply["link"] not in (
-        "shared_target", "shared_process", "insufficient"
-    ):
-        raise ValueError("Invalid opinion format")
-    ids = _ids(reply, visible)
-    link = reply["link"]
-    if link == "insufficient":
-        return {"link": link, "ids": ids}
+def _check_single_link(item, visible):
+    if not isinstance(item, dict) or set(item) != {"link", "ids"}:
+        raise ValueError("Invalid link entry format")
+    link = item["link"]
+    if link not in ("shared_target", "shared_process"):
+        raise ValueError("Unsupported link type")
+    ids = _ids(item["ids"], visible)
     events = [visible[i] for i in ids]
     field = "target" if link == "shared_target" else "process"
     values = {e[field] for e in events}
@@ -148,20 +189,70 @@ def _check(reply, visible):
         if any(not e["host"] and e["kind"] != "zeek" for e in events):
             raise ValueError("Missing endpoint host")
         hosts.discard("")
-    elif field == "target" and kinds != {"write", "load"}:
+    elif field == "target" and kinds == {"write", "load"}:
+        writes = [e["t_ms"] for e in events if e["kind"] == "write"]
+        loads = [e["t_ms"] for e in events if e["kind"] == "load"]
+        if min(writes) >= max(loads):
+            raise ValueError("Write must precede load for shared_target")
+    elif field == "target":
         raise ValueError("Unsupported target relation")
     if len(ids) < 2 or "" in hosts or len(hosts) != 1 or "" in values or len(values) != 1:
         raise ValueError("Claimed link does not match the inspected evidence")
     return {"link": link, "ids": ids}
 
 
-def advise(cards: list[dict], chat=None) -> dict:
-    """Read one subset, compare two independent assessments, never edit a finding.
+def _check(reply, visible):
+    """Validate structured model opinion; supports both multi-link and legacy single-link responses."""
+    keys = set(reply)
+    if keys == {"link", "ids"}:
+        if reply["link"] == "insufficient":
+            return {"links": [], "insufficient_ids": _ids(reply["ids"], visible)}
+        return {"links": [_check_single_link(reply, visible)]}
 
-    chat(role, payload) receives select, assess, verify in order. It returns a
-    read_events request for select, then a link and IDs for each assessment.
-    Without an injected callback the three APT_LLM_* settings are required.
-    """
+    if not (keys == {"links"} or keys == {"links", "insufficient_ids"}):
+        raise ValueError("Invalid opinion format")
+    raw_links = reply["links"]
+    if not isinstance(raw_links, list) or len(raw_links) > MAX_READ:
+        raise ValueError("links must be a bounded list")
+    if not raw_links:
+        if "insufficient_ids" not in reply:
+            raise ValueError("Empty links must cite insufficient_ids")
+        return {"links": [], "insufficient_ids": _ids(reply["insufficient_ids"], visible)}
+    if "insufficient_ids" in reply:
+        raise ValueError("Cannot mix defensible links with insufficient_ids")
+
+    checked = []
+    seen = set()
+    for item in raw_links:
+        norm = _check_single_link(item, visible)
+        sig = (norm["link"], tuple(norm["ids"]))
+        if sig in seen:
+            raise ValueError("Duplicate link claim")
+        seen.add(sig)
+        checked.append(norm)
+    checked.sort(key=lambda x: (x["link"], x["ids"]))
+    return {"links": checked}
+
+
+def _select_visible_ids(request: dict, events: dict[str, dict]) -> tuple[str, list[str]]:
+    tool = request.get("tool")
+    if tool == "read_events" and set(request) == {"tool", "ids"}:
+        return "read_events", _ids(request["ids"], events)
+    if tool == "run_sql" and set(request) == {"tool", "sql"}:
+        rows = query_sanitized_sql(list(events.values()), request["sql"], max_rows=MAX_READ)
+        ids = []
+        for row in rows:
+            eid = row.get("id")
+            if isinstance(eid, str) and eid in events and eid not in ids:
+                ids.append(eid)
+        if not ids:
+            raise ValueError("SQL query returned no valid event IDs")
+        return "run_sql", sorted(ids[:MAX_READ])
+    raise ValueError("Only read_events by ID or read-only run_sql is supported")
+
+
+def advise(cards: list[dict], chat=None) -> dict:
+    """Retrieve one bounded subset (via IDs or read-only SQL), compare two independent assessments."""
     events = _project(cards)
     if chat is None:
         chat = _client()
@@ -179,9 +270,7 @@ def advise(cards: list[dict], chat=None) -> dict:
 
     catalog = [{k: e[k] for k in ("id", "kind", "t_ms")} for e in events.values()]
     request = ask("investigator", {"stage": "select", "catalog": catalog})
-    if set(request) != {"tool", "ids"} or request["tool"] != "read_events":
-        raise ValueError("Only read_events by ID is supported")
-    read_ids = _ids(request, events)
+    tool_used, read_ids = _select_visible_ids(request, events)
     visible = {i: events[i] for i in read_ids}
 
     def opinion(role, stage):
@@ -191,6 +280,15 @@ def advise(cards: list[dict], chat=None) -> dict:
 
     first = opinion("investigator", "assess")
     second = opinion("reviewer", "verify")
-    agreed = first == second and first["link"] != "insufficient"
-    return {"status": "agreed" if agreed else "needs_review", "read_ids": read_ids,
-            "investigator": first, "reviewer": second}
+    agreed = bool(first["links"]) and first["links"] == second["links"]
+    result = {
+        "status": "agreed" if agreed else "needs_review",
+        "tool_used": tool_used,
+        "read_ids": read_ids,
+        "investigator": first,
+        "reviewer": second,
+    }
+    models = getattr(chat, "models", None)
+    if isinstance(models, dict):
+        result["models"] = dict(models)
+    return result

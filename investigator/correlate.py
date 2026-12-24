@@ -2,7 +2,9 @@
 from contextlib import closing
 from dataclasses import asdict
 import ntpath
+import re
 import sqlite3
+from time import monotonic
 
 from .ingest import Event
 
@@ -10,6 +12,65 @@ WRITE_SECONDS = 300
 CONNECT_SECONDS = 10
 SKEW_SECONDS = 2
 ADDRESS_SECONDS = 300
+
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_SQL_STRING_RE = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"")
+_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER)\b",
+    re.IGNORECASE,
+)
+
+
+def _validate_readonly_sql(sql: str) -> str:
+    """Allow a single read-only SELECT/WITH query; strip comments/literals before keyword checks."""
+    if not isinstance(sql, str) or not sql.strip() or len(sql) > 2000:
+        raise ValueError("SQL query must be a non-empty string under 2000 chars")
+    cleaned = _SQL_COMMENT_RE.sub(" ", sql).strip()
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    scrubbed = _SQL_STRING_RE.sub("''", cleaned)
+    if ";" in scrubbed:
+        raise ValueError("Multiple SQL statements are not allowed")
+    first = scrubbed.split(None, 1)[0].upper() if scrubbed else ""
+    if first not in ("SELECT", "WITH"):
+        raise ValueError("Only SELECT/WITH read-only queries are allowed")
+    if _SQL_FORBIDDEN_RE.search(scrubbed):
+        raise ValueError("Write or schema SQL keywords are forbidden")
+    return cleaned
+
+
+def query_sanitized_sql(events: list[dict], sql: str, *, max_rows: int = 8, timeout_sec: float = 1.0) -> list[dict]:
+    """Execute one strictly read-only SQL query over projected, already-aliased events."""
+    stmt = _validate_readonly_sql(sql)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute(
+            "CREATE TABLE events (id TEXT PRIMARY KEY, kind TEXT, t_ms INTEGER, "
+            "host TEXT, process TEXT, target TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO events VALUES (?,?,?,?,?,?)",
+            ((e["id"], e["kind"], e["t_ms"], e["host"], e["process"], e["target"]) for e in events),
+        )
+        for col in ("kind", "host", "process", "target", "t_ms"):
+            db.execute(f"CREATE INDEX idx_ev_{col} ON events ({col})")
+        db.commit()
+        db.execute("PRAGMA query_only=ON")
+
+        deadline = monotonic() + max(0.1, float(timeout_sec))
+
+        def _guard() -> int:
+            return 1 if monotonic() > deadline else 0
+
+        db.set_progress_handler(_guard, 2000)
+        try:
+            cur = db.execute(stmt)
+            cols = [d[0] for d in (cur.description or ())]
+            rows = cur.fetchmany(max_rows)
+            return [dict(zip(cols, row)) for row in rows]
+        except sqlite3.OperationalError as exc:
+            raise ValueError(f"Read-only SQL execution failed: {exc}") from exc
+        finally:
+            db.set_progress_handler(None, 0)
 
 
 def _index(db, events):

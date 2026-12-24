@@ -5,10 +5,25 @@ from pathlib import Path
 import sys
 from xml.etree.ElementTree import ParseError
 
-from .advisory import advise
+from .advisory import MAX_CARDS, advise
 from .correlate import investigate
 from .ingest import read_events
 from .report import html
+
+
+def _select_cards_for_review(events, finding):
+    """Provide full scenario context (up to MAX_CARDS) so stage-1 retrieval filters real noise."""
+    if len(events) <= MAX_CARDS:
+        return [e.card() for e in events]
+    pinned = set(finding["primary"] + finding["context"])
+    picked = [e for e in events if e.id in pinned]
+    for e in events:
+        if len(picked) >= MAX_CARDS:
+            break
+        if e.id not in pinned:
+            picked.append(e)
+    picked.sort(key=lambda e: (e.ts, e.id))
+    return [e.card() for e in picked]
 
 
 def analyze(folder, *, llm=False):
@@ -16,9 +31,8 @@ def analyze(folder, *, llm=False):
     report = investigate(events)
     if llm and report["findings"]:
         finding = report["findings"][0]
-        keys = set(finding["primary"] + finding["context"])
         try:
-            finding["advisory"] = advise([e.card() for e in events if e.id in keys])
+            finding["advisory"] = advise(_select_cards_for_review(events, finding))
         except (RuntimeError, ValueError) as exc:
             print(f"Optional review unavailable: {exc}", file=sys.stderr)
             finding["advisory"] = {"status": "unavailable"}

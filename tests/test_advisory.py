@@ -1,4 +1,4 @@
-"""No network calls. Exercise the model boundary with local test doubles."""
+"""No network calls. Exercise the model boundary, read-only SQL tool and cross-role verification."""
 from copy import deepcopy
 import io
 import json
@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from investigator.advisory import MAX_RESPONSE, advise
+from investigator.advisory import DEFAULT_MAX_TOKENS, MAX_RESPONSE, advise
 
 
 def card(number, kind, target="", process="", host="private-host"):
@@ -18,10 +18,12 @@ CARDS = [card(1, "write", r"C:\Lab\PrivateName\sample.dll", "writer-guid"),
          card(2, "load", r"C:\Lab\PrivateName\sample.dll", "loader-guid"),
          card(3, "connect", "private-ip", "loader-guid")]
 READ = {"tool": "read_events", "ids": ["E001", "E002"]}
-MATCH = {"link": "shared_target", "ids": ["E002", "E001"]}
-UNSURE = {"link": "insufficient", "ids": ["E002"]}
+MATCH = {"links": [{"link": "shared_target", "ids": ["E002", "E001"]}]}
+LEGACY_MATCH = {"link": "shared_target", "ids": ["E002", "E001"]}
+UNSURE = {"links": [], "insufficient_ids": ["E002"]}
 CONFIG = {"APT_LLM_URL": "https://example.invalid/v1/chat/completions",
-          "APT_LLM_KEY": "private-key", "APT_LLM_MODEL": "test-model"}
+          "APT_LLM_KEY": "private-key", "APT_LLM_MODEL": "investigator-model",
+          "APT_LLM_REVIEWER_MODEL": "reviewer-model"}
 
 
 def fake_chat(*replies):
@@ -43,11 +45,12 @@ class AdvisoryTests(unittest.TestCase):
             if role == "investigator":
                 payload["events"][1]["target"] = "tampered"
                 return MATCH
-            return {"link": "shared_target", "ids": ["E001", "E002"]}
+            return {"links": [{"link": "shared_target", "ids": ["E001", "E002"]}]}
 
         result = advise(cards, chat)
         self.assertEqual(cards, original)
         self.assertEqual(result["status"], "agreed")
+        self.assertEqual(result["tool_used"], "read_events")
         self.assertEqual(result["read_ids"], READ["ids"])
         self.assertEqual([(role, p["stage"]) for role, p in calls],
                          [("investigator", "select"), ("investigator", "assess"), ("reviewer", "verify")])
@@ -60,6 +63,65 @@ class AdvisoryTests(unittest.TestCase):
                        "private-host", "writer-guid", "loader-guid", "private-ip", "2026-01-15"):
             self.assertNotIn(secret, json.dumps([calls, result]))
 
+    def test_readonly_sql_tool_selects_and_agrees_on_multi_links(self):
+        cards = [
+            card(1, "write", r"C:\Lab\Demo\mod.dll", "writer-guid"),
+            card(2, "start", "", "loader-guid"),
+            card(3, "load", r"C:\LAB\DEMO\MOD.DLL", "loader-guid"),
+            card(4, "connect", "noise-flow", "noise-guid"),
+        ]
+        sql_req = {
+            "tool": "run_sql",
+            "sql": "SELECT id FROM events WHERE kind IN ('write','start','load') ORDER BY t_ms",
+        }
+        inv_links = {
+            "links": [
+                {"link": "shared_process", "ids": ["E003", "E002"]},
+                {"link": "shared_target", "ids": ["E003", "E001"]},
+            ]
+        }
+        rev_links = {
+            "links": [
+                {"link": "shared_target", "ids": ["E001", "E003"]},
+                {"link": "shared_process", "ids": ["E002", "E003"]},
+            ]
+        }
+        result = advise(cards, fake_chat(sql_req, inv_links, rev_links))
+        self.assertEqual(result["status"], "agreed")
+        self.assertEqual(result["tool_used"], "run_sql")
+        self.assertEqual(result["read_ids"], ["E001", "E002", "E003"])
+        self.assertEqual(len(result["investigator"]["links"]), 2)
+
+    def test_sql_injection_and_write_queries_rejected(self):
+        bad_sqls = [
+            "DELETE FROM events",
+            "DROP TABLE events",
+            "PRAGMA query_only = OFF",
+            "SELECT id FROM events; DROP TABLE events",
+            "UPDATE events SET host='H9'",
+            "SELECT id FROM events WHERE kind='nonexistent'",
+            "",
+        ]
+        for sql in bad_sqls:
+            with self.subTest(sql=sql), self.assertRaises(ValueError):
+                advise(CARDS, fake_chat({"tool": "run_sql", "sql": sql}))
+
+    def test_windows_path_case_normalization_in_advisory(self):
+        cards = [
+            card(1, "write", r"C:\Lab\PrivateName\sample.dll", "writer-guid"),
+            card(2, "load", r"c:\lab\privatename\SAMPLE.DLL", "loader-guid"),
+        ]
+        result = advise(cards, fake_chat(READ, MATCH, LEGACY_MATCH))
+        self.assertEqual(result["status"], "agreed")
+
+    def test_write_must_precede_load_for_shared_target(self):
+        reversed_cards = [
+            card(1, "load", r"C:\Lab\sample.dll", "loader-guid"),
+            card(2, "write", r"C:\Lab\sample.dll", "writer-guid"),
+        ]
+        with self.assertRaises(ValueError):
+            advise(reversed_cards, fake_chat(READ, MATCH))
+
     def test_disagreement_and_two_uncertain_opinions_require_review(self):
         for first in (MATCH, UNSURE):
             with self.subTest(first=first):
@@ -68,7 +130,7 @@ class AdvisoryTests(unittest.TestCase):
 
     def test_process_and_network_links(self):
         cards = [card(1, "start", process="g"), card(2, "connect", "tuple", "g")]
-        process = {"link": "shared_process", "ids": READ["ids"]}
+        process = {"links": [{"link": "shared_process", "ids": READ["ids"]}]}
         self.assertEqual(advise(cards, fake_chat(READ, process, process))["status"], "agreed")
         cards = [card(1, "connect", "tuple"), card(2, "zeek", "tuple", host="")]
         self.assertEqual(advise(cards, fake_chat(READ, MATCH, MATCH))["status"], "agreed")
@@ -77,9 +139,10 @@ class AdvisoryTests(unittest.TestCase):
             advise(cards, fake_chat(READ, MATCH))
 
     def test_invalid_tool_request(self):
-        for req in ({"tool": "run_sql", "ids": READ["ids"]}, dict(READ, ids=[]),
+        for req in ({"tool": "exec_shell", "ids": READ["ids"]}, dict(READ, ids=[]),
                     dict(READ, ids=["E999"]), dict(READ, ids=["E001"] * 2),
-                    dict(READ, ids="E001"), dict(READ, path="/etc/other")):
+                    dict(READ, ids="E001"), dict(READ, path="/etc/other"),
+                    {"tool": "run_sql", "ids": READ["ids"]}):
             with self.subTest(req=req), self.assertRaises(ValueError):
                 advise(CARDS, fake_chat(req))
 
@@ -89,13 +152,18 @@ class AdvisoryTests(unittest.TestCase):
             advise(cards, fake_chat(dict(READ, ids=[c["id"] for c in cards])))
 
     def test_cannot_cite_catalog_only_or_invented_id(self):
-        for reply in (dict(UNSURE, ids=["E003"]), dict(UNSURE, ids=["E777"]),
-                      dict(UNSURE, note="see E003"), dict(UNSURE, link="trust_me")):
+        for reply in ({"links": [], "insufficient_ids": ["E003"]},
+                      {"links": [], "insufficient_ids": ["E777"]},
+                      {"links": [], "insufficient_ids": ["E002"], "note": "see E003"},
+                      {"link": "trust_me", "ids": ["E002"]},
+                      {"links": []},
+                      {"links": [{"link": "shared_target", "ids": ["E001", "E002"]}],
+                       "insufficient_ids": ["E002"]}):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 advise(CARDS, fake_chat(READ, MATCH, reply))
 
     def test_cannot_claim_unsupported_process_or_target(self):
-        process = {"link": "shared_process", "ids": READ["ids"]}
+        process = {"links": [{"link": "shared_process", "ids": READ["ids"]}]}
         cases = [(CARDS, process),
                  ([card(1, "load"), card(2, "write")], MATCH),
                  ([card(1, "write", "file"), card(2, "load", "file", host="other")], MATCH),
@@ -149,21 +217,37 @@ class AdvisoryTests(unittest.TestCase):
 
     @patch.dict(os.environ, CONFIG)
     @patch("investigator.advisory.HTTPSConnection")
-    def test_openai_response_envelope(self, connect):
-        def envelope(reply):
-            content = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]})
+    def test_openai_response_envelope_heterogeneous_models_and_fenced_json(self, connect):
+        def envelope(reply, fenced=False):
+            raw = json.dumps(reply)
+            if fenced:
+                raw = f"```json\n{raw}\n```"
+            content = json.dumps({"choices": [{"message": {"content": raw}}]})
             response = io.BytesIO(content.encode())
             response.status = 200
             return response
 
-        connect.return_value.getresponse.side_effect = map(envelope, (READ, MATCH, MATCH))
+        connect.return_value.getresponse.side_effect = [
+            envelope(READ),
+            envelope(MATCH, fenced=True),
+            envelope(MATCH),
+        ]
         result = advise(CARDS)
         self.assertEqual(result["status"], "agreed")
+        self.assertEqual(result["models"], {
+            "investigator": "investigator-model",
+            "reviewer": "reviewer-model",
+        })
         self.assertEqual(connect.call_count, 3)
+        sent_models = []
         for call in connect.return_value.request.call_args_list:
             method, path, body, headers = call.args
+            payload = json.loads(body)
+            sent_models.append(payload["model"])
             self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
             self.assertEqual(headers["Authorization"], "Bearer private-key")
-            self.assertEqual(json.loads(body)["model"], CONFIG["APT_LLM_MODEL"])
+            self.assertEqual(payload["temperature"], 0)
+            self.assertEqual(payload["max_tokens"], DEFAULT_MAX_TOKENS)
             self.assertNotIn(b"private-key", body)
             self.assertNotIn(b"PrivateName", body)
+        self.assertEqual(sent_models, ["investigator-model", "investigator-model", "reviewer-model"])
